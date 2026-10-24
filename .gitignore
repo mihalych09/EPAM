@@ -1,0 +1,17 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
+
+# Zip, який збирає Terraform
+infra/lambda/menu.zip
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Редактор
+.vscode/
