@@ -38,3 +38,14 @@ resource "aws_lambda_permission" "apigw_menu" {
 output "menu_url" {
   value = "${aws_apigatewayv2_api.main.api_endpoint}/menu"
 }
+
+resource "aws_apigatewayv2_stage" "default" {
+  api_id      = aws_apigatewayv2_api.main.id
+  name        = "$default"
+  auto_deploy = true
+
+  default_route_settings {
+    throttling_rate_limit  = 10   # запитів на секунду
+    throttling_burst_limit = 20
+  }
+}

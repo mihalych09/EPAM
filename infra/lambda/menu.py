@@ -5,7 +5,7 @@ from decimal import Decimal
 import boto3  # pyright: ignore[reportMissingImports]
 from boto3.dynamodb.conditions import Key
 
-table = boto3.resource("dynamodb").Table(os.environ["restaurant_menu_table"])
+table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
 
 
 def _json_default(value):
