@@ -114,6 +114,10 @@ export async function api(path, { method = "GET", body } = {}) {
     throw new Error("Сесія закінчилась, увійдіть знову");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Помилка ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(data.error || `Помилка ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }

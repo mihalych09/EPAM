@@ -4,14 +4,16 @@ import re
 import uuid
 from datetime import date as date_cls
 from datetime import datetime
+from datetime import timezone
 from decimal import Decimal
 
 import boto3  # pyright: ignore[reportMissingImports]
 from boto3.dynamodb.conditions import Attr, Key
 from boto3.dynamodb.types import TypeSerializer
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 dynamodb = boto3.resource("dynamodb")
+dynamodb_client = boto3.client("dynamodb")
 bookings_table = dynamodb.Table(os.environ["BOOKINGS_TABLE"])
 menu_table = dynamodb.Table(os.environ["MENU_TABLE"])
 serializer = TypeSerializer()
@@ -209,7 +211,7 @@ def _set_status(booking_id, current, new):
     try:
         bookings_table.update_item(
             Key={"pk": f"BOOKING#{booking_id}", "sk": "META"},
-            UpdateExpression="SET #s = :new",
+            UpdateExpression="SET #s = :new REMOVE gsi2pk, gsi2sk",
             ConditionExpression="#s = :current",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":new": new, ":current": current},
@@ -236,7 +238,7 @@ def _set_booking_status(booking_id, current, new, seating=None):
     try:
         bookings_table.update_item(
             Key={"pk": f"BOOKING#{booking_id}", "sk": "META"},
-            UpdateExpression="SET " + ", ".join(updates),
+            UpdateExpression="SET " + ", ".join(updates) + " REMOVE gsi2pk, gsi2sk",
             ConditionExpression="#s = :current",
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
@@ -346,6 +348,7 @@ def create_booking(event):
         return _error(400, order_error)
 
     booking_id = uuid.uuid4().hex[:8]
+    created_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     booking = {
         "pk": f"BOOKING#{booking_id}",
         "sk": "META",
@@ -361,6 +364,9 @@ def create_booking(event):
         "prepaid": prepaid,
         "serve_time": serve_time,
         "status": "NEW",
+        "created_at": created_at,
+        "gsi2pk": "STATUS#NEW",
+        "gsi2sk": f"{created_at}#{booking_id}",
         "total_items": sum(line["qty"] for line in lines),
         "total_amount": subtotal,
         "participants_count": 1 if lines else 0,
@@ -393,8 +399,46 @@ def create_booking(event):
                 }
             }
         )
-    dynamodb.meta.client.transact_write_items(TransactItems=transaction)
+    try:
+        dynamodb_client.transact_write_items(TransactItems=transaction)
+    except ClientError as exc:
+        print(
+            "Booking transaction failed: "
+            f"{exc.response.get('Error', {}).get('Code')}; "
+            f"cancellation reasons: {exc.response.get('CancellationReasons', [])!r}"
+        )
+        raise
+    _send_booking_notification(booking)
     return _response(201, {"id": booking_id, "status": "NEW"})
+
+
+def _send_booking_notification(booking):
+    recipient = os.environ.get("ADMIN_NOTIFICATION_EMAIL")
+    if not recipient:
+        return
+
+    subject = f"Нове бронювання VERDE #{booking['pk'].split('#', 1)[1]}"
+    body = (
+        "Надійшов новий запит на бронювання.\n\n"
+        f"Гість: {booking['organizer']}\n"
+        f"Дата: {booking['date']} о {booking['time']}\n"
+        f"Кількість гостей: {booking['guests']}\n"
+        f"Номер бронювання: {booking['pk'].split('#', 1)[1]}\n"
+        f"Статус: {booking['status']}\n"
+    )
+    try:
+        boto3.client("sesv2").send_email(
+            FromEmailAddress=recipient,
+            Destination={"ToAddresses": [recipient]},
+            Content={
+                "Simple": {
+                    "Subject": {"Data": subject, "Charset": "UTF-8"},
+                    "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+                }
+            },
+        )
+    except (BotoCoreError, ClientError) as exc:
+        print(f"Booking notification email failed: {exc!r}")
 
 
 def list_bookings(event):
@@ -429,6 +473,25 @@ def list_bookings(event):
     return _response(200, {"date": day, "stats": stats, "bookings": bookings})
 
 
+def list_new_bookings(event):
+    result = bookings_table.query(
+        IndexName="by_status",
+        KeyConditionExpression=Key("gsi2pk").eq("STATUS#NEW"),
+        ScanIndexForward=False,
+        Limit=50,
+    )
+    bookings = []
+    for meta in result.get("Items", []):
+        view = _booking_view(meta)
+        total_amount = meta.get("total_amount", 0)
+        view["created_at"] = meta.get("created_at", "")
+        view["total_items"] = meta.get("total_items", 0)
+        view["total_amount"] = total_amount
+        view["amount_due"] = max(total_amount - view["prepaid"], 0)
+        bookings.append(view)
+    return _response(200, {"bookings": bookings})
+
+
 def put_order(event):
     booking_id = event["pathParameters"]["id"]
     body = _parse_body(event)
@@ -440,10 +503,13 @@ def put_order(event):
 
     if not isinstance(participant, str) or not 0 < len(participant.strip()) <= 50:
         return _error(400, "participant must be a string of 1-50 characters")
-    meta, _ = _get_booking_items(booking_id)
+    meta, orders = _get_booking_items(booking_id)
     if meta is None:
         return _error(404, "Booking not found")
-    if meta["status"] != "NEW":
+    claims = _claims(event)
+    if meta.get("organizer_id") != claims.get("sub") and not _is_admin(claims):
+        return _error(403, "You cannot edit this booking")
+    if meta["status"] not in {"NEW", "CONFIRMED"}:
         return _error(409, "Order can no longer be edited")
 
     lines, subtotal, order_error = _prepare_order(items)
@@ -451,6 +517,23 @@ def put_order(event):
         return _error(400, order_error)
 
     name = participant.strip()
+    if meta["status"] == "CONFIRMED":
+        existing = next((order for order in orders if order["participant"] == name), None)
+        previous_quantities = {}
+        if existing:
+            for item in existing["items"]:
+                previous_quantities[item["dish_id"]] = (
+                    previous_quantities.get(item["dish_id"], 0) + item["qty"]
+                )
+        new_quantities = {}
+        for item in lines:
+            new_quantities[item["dish_id"]] = new_quantities.get(item["dish_id"], 0) + item["qty"]
+        if not lines or any(
+            new_quantities.get(dish_id, 0) < quantity
+            for dish_id, quantity in previous_quantities.items()
+        ):
+            return _error(409, "Confirmed orders can only have dishes added")
+
     bookings_table.put_item(
         Item={
             "pk": f"BOOKING#{booking_id}",
@@ -469,6 +552,9 @@ def get_summary(event):
     meta, orders = _get_booking_items(booking_id)
     if meta is None:
         return _error(404, "Booking not found")
+    claims = _claims(event)
+    if meta.get("organizer_id") != claims.get("sub") and not _is_admin(claims):
+        return _error(403, "You cannot view this booking")
     return _response(200, _build_summary(meta, orders))
 
 
@@ -589,6 +675,7 @@ def list_guests(event):
 ROUTES = {
     "POST /bookings": create_booking,
     "GET /bookings": list_bookings,
+    "GET /admin/new-bookings": list_new_bookings,
     "POST /bookings/{id}/orders": put_order,
     "GET /bookings/{id}/summary": get_summary,
     "POST /bookings/{id}/confirm": confirm_booking,
@@ -600,6 +687,7 @@ ROUTES = {
 
 ADMIN_ROUTES = {
     "GET /bookings",
+    "GET /admin/new-bookings",
     "PATCH /bookings/{id}/status",
     "POST /bookings/{id}/orders/remove",
     "GET /guests",

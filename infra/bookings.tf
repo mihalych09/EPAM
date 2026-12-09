@@ -30,12 +30,29 @@ resource "aws_dynamodb_table" "bookings" {
     type = "S"
   }
 
+  attribute {
+    name = "gsi2pk"
+    type = "S"
+  }
+
+  attribute {
+    name = "gsi2sk"
+    type = "S"
+  }
+
   # Список бронювань за днем (для таблиці в адмін-панелі).
   # Індекс "розріджений": у ньому лише записи META, бо тільки вони мають gsi1pk.
   global_secondary_index {
     name            = "by_date"
     hash_key        = "gsi1pk"
     range_key       = "gsi1sk"
+    projection_type = "ALL"
+  }
+
+  global_secondary_index {
+    name            = "by_status"
+    hash_key        = "gsi2pk"
+    range_key       = "gsi2sk"
     projection_type = "ALL"
   }
 }
@@ -76,6 +93,11 @@ data "aws_iam_policy_document" "bookings_access" {
     actions   = ["dynamodb:GetItem"]
     resources = [aws_dynamodb_table.main.arn]
   }
+
+  statement {
+    actions   = ["ses:SendEmail"]
+    resources = [aws_sesv2_email_identity.admin_notification.arn]
+  }
 }
 
 resource "aws_iam_role_policy" "bookings_access" {
@@ -107,8 +129,13 @@ resource "aws_lambda_function" "bookings" {
     variables = {
       BOOKINGS_TABLE = aws_dynamodb_table.bookings.name
       MENU_TABLE     = aws_dynamodb_table.main.name
+      ADMIN_NOTIFICATION_EMAIL = var.admin_email
     }
   }
+}
+
+resource "aws_sesv2_email_identity" "admin_notification" {
+  email_identity = var.admin_email
 }
 
 # ---------- API Gateway: інтеграція та маршрути ----------
@@ -123,6 +150,7 @@ locals {
   booking_routes = [
     "POST /bookings",
     "GET /bookings",
+    "GET /admin/new-bookings",
     "POST /bookings/{id}/orders",
     "GET /bookings/{id}/summary",
     "POST /bookings/{id}/confirm",

@@ -2,20 +2,21 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { money } from "./common";
 
-// Страви учасників у правій панелі. Редагувати можна, лише поки бронювання має статус NEW.
-export default function OrderEditor({ summary, onChanged }) {
+// Full order editing is limited to NEW; confirmed orders only allow adding dishes.
+export default function OrderEditor({ summary, onChanged, allowParticipantRemoval = true }) {
   const bookingId = summary.booking.id;
   const editable = summary.booking.status === "NEW";
+  const canAddDishes = editable || summary.booking.status === "CONFIRMED";
   const [dishes, setDishes] = useState([]);
   const [newName, setNewName] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!editable) return;
+    if (!canAddDishes) return;
     api("/menu")
       .then((d) => setDishes(d.dishes || []))
-      .catch(() => {});
-  }, [editable]);
+      .catch((e) => setError(e.message));
+  }, [canAddDishes]);
 
   async function run(fn) {
     try {
@@ -76,7 +77,7 @@ export default function OrderEditor({ summary, onChanged }) {
             <strong>{p.participant}</strong>
             <span className="row-gap">
               {money(p.subtotal)}
-              {editable && (
+              {editable && allowParticipantRemoval && (
                 <button
                   className="icon-btn"
                   title="Видалити учасника"
@@ -113,7 +114,7 @@ export default function OrderEditor({ summary, onChanged }) {
             </div>
           ))}
 
-          {editable && (
+          {canAddDishes && (
             <select className="add-dish" value="" onChange={(e) => addDish(p, e.target.value)}>
               <option value="" disabled>
                 ＋ Додати страву

@@ -46,13 +46,13 @@ export default function GuestsPage() {
         {!loading && rows.length === 0 && <div className="empty muted">Гостей не знайдено</div>}
         {rows.map((g) => (
           <div key={`${g.phone}-${g.name}`} className="tr guests-row nohover">
-            <span>
+            <span data-label="Гість">
               <strong>{g.name}</strong>
             </span>
-            <span>{g.phone || "—"}</span>
-            <span>{g.visits}</span>
-            <span>{money(g.total_spent)}</span>
-            <span>{g.last_date}</span>
+            <span data-label="Телефон">{g.phone || "—"}</span>
+            <span data-label="Візитів">{g.visits}</span>
+            <span data-label="Сума замовлень">{money(g.total_spent)}</span>
+            <span data-label="Останній візит">{g.last_date}</span>
           </div>
         ))}
       </div>

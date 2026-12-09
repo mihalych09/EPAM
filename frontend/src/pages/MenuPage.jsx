@@ -144,20 +144,20 @@ export default function MenuPage() {
           <div className="table">
             {list.map((d) => (
               <div key={d.id} className="tr menu-row nohover">
-                <span className="menu-dish-name">
+                <span className="menu-dish-name" data-label="Страва">
                   <img src={menuImageFor(d.id)} alt="" />
                   <span>
                     <strong>{d.name}</strong>
                     <div className="muted small">{d.id}</div>
                   </span>
                 </span>
-                <span>{money(d.price)}</span>
-                <span>
+                <span data-label="Ціна">{money(d.price)}</span>
+                <span data-label="Наявність">
                   <button className={d.available ? "badge ok" : "badge cancel"} onClick={() => toggle(d)}>
                     {d.available ? "• Є в наявності" : "• Закінчилась"}
                   </button>
                 </span>
-                <span className="row-gap">
+                <span className="row-gap" data-label="Дії">
                   <button className="btn" onClick={() => setEditing(d)}>
                     Редагувати
                   </button>

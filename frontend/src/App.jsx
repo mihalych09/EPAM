@@ -141,7 +141,7 @@ function ConfirmSeating({ booking, bookings, busy, error, onClose, onConfirm }) 
           if (selectedPlacement) onConfirm(booking.id, selectedPlacement.hall, selectedPlacement.tables);
         }}
       >
-        <h2>Підтвердити бронювання</h2>
+        <h2>Забронювати</h2>
         <p className="muted">
           {booking.organizer} · {booking.date} о {booking.time} · {booking.guests} гостей
         </p>
@@ -281,6 +281,8 @@ function Admin({ token, onLogout }) {
   const user = parseToken(token);
   const [date, setDate] = useState(today());
   const [data, setData] = useState({ stats: { bookings: 0, guests: 0, needs_attention: 0 }, bookings: [] });
+  const [newBookings, setNewBookings] = useState([]);
+  const [dismissedNotifications, setDismissedNotifications] = useState(() => new Set());
   const [tab, setTab] = useState("all");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(null);
@@ -310,12 +312,27 @@ function Admin({ token, onLogout }) {
     }
   }, [date]);
 
+  const loadNewBookings = useCallback(async () => {
+    try {
+      const result = await api("/admin/new-bookings");
+      setNewBookings(result.bookings);
+    } catch (e) {
+      setError(e.message);
+    }
+  }, []);
+
   useEffect(() => {
     load();
     if (page !== "orders") return undefined;
     const refresh = window.setInterval(load, 15000);
     return () => window.clearInterval(refresh);
   }, [load, page]);
+
+  useEffect(() => {
+    loadNewBookings();
+    const refresh = window.setInterval(loadNewBookings, 15000);
+    return () => window.clearInterval(refresh);
+  }, [loadNewBookings]);
 
   useEffect(() => {
     if (!selected) {
@@ -370,6 +387,7 @@ function Admin({ token, onLogout }) {
   }, [data, tab, query]);
 
   const withDishes = data.bookings.filter((b) => b.total_items > 0).length;
+  const activeNotifications = newBookings.filter((booking) => !dismissedNotifications.has(booking.id));
   const tablesCount = new Set(
     data.bookings.flatMap((booking) => {
       const tables = booking.tables?.length ? booking.tables : booking.table ? [booking.table] : [];
@@ -386,6 +404,9 @@ function Admin({ token, onLogout }) {
         {NAV.map(([id, text]) => (
           <button key={id} className={page === id ? "nav active" : "nav"} onClick={() => setPage(id)}>
             {text}
+            {id === "orders" && activeNotifications.length > 0 && (
+              <span className="nav-count">{activeNotifications.length}</span>
+            )}
           </button>
         ))}
         <div className="spacer" />
@@ -402,6 +423,36 @@ function Admin({ token, onLogout }) {
       </nav>
 
       <main className="main">
+        {activeNotifications.length > 0 && (
+          <section className="booking-alerts" aria-live="polite">
+            <div className="booking-alerts-heading">
+              <strong>Нові запити на бронювання ({activeNotifications.length})</strong>
+              <span className="muted small">Оновлюється автоматично</span>
+            </div>
+            {activeNotifications.map((booking) => (
+              <div className="booking-alert" key={booking.id}>
+                <span>
+                  <strong>{booking.organizer}</strong>
+                  <span className="muted"> · {booking.date} о {booking.time} · {booking.guests} гостей</span>
+                </span>
+                <span className="row-gap">
+                  <button className="btn primary" onClick={() => openBooking(booking.date, booking.id)}>
+                    Відкрити
+                  </button>
+                  <button
+                    className="icon-btn"
+                    aria-label="Закрити сповіщення"
+                    onClick={() =>
+                      setDismissedNotifications((current) => new Set([...current, booking.id]))
+                    }
+                  >
+                    ✕
+                  </button>
+                </span>
+              </div>
+            ))}
+          </section>
+        )}
         {page === "orders" && (
         <>
         <header className="page-head">
@@ -482,21 +533,21 @@ function Admin({ token, onLogout }) {
                   className={`tr ${selected === b.id ? "selected" : ""}`}
                   onClick={() => setSelected(b.id)}
                 >
-                  <span>
+                  <span data-label="Гість">
                     <strong>{b.organizer}</strong>
                     <div className="muted small">
                       #{b.id} {b.phone && `· ${b.phone}`}
                     </div>
                   </span>
-                  <span>
+                  <span data-label="Бронювання">
                     {b.time} · {b.guests} гості
                     <div className="muted small">{seatingLabel(b)}</div>
                   </span>
-                  <span>{dishesLabel(b.total_items)}</span>
-                  <span>
+                  <span data-label="Страви">{dishesLabel(b.total_items)}</span>
+                  <span data-label="Статус">
                     <Badge status={b.status} />
                   </span>
-                  <span>
+                  <span data-label="Сума">
                     {b.total_items ? money(b.total_amount) : "—"}
                     <div className="muted small">{b.prepaid ? `Внесено ${money(b.prepaid)}` : "Без передоплати"}</div>
                   </span>
