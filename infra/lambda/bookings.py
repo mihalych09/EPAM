@@ -7,15 +7,20 @@ from datetime import datetime
 from decimal import Decimal
 
 import boto3  # pyright: ignore[reportMissingImports]
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 dynamodb = boto3.resource("dynamodb")
 bookings_table = dynamodb.Table(os.environ["BOOKINGS_TABLE"])
 menu_table = dynamodb.Table(os.environ["MENU_TABLE"])
+serializer = TypeSerializer()
 
 MAX_ITEMS_PER_ORDER = 20
 MAX_QTY = 20
+HALL_COUNT = 5
+TABLE_CAPACITIES = (2, 3, 4, 5, 5)
+BOOKING_DURATION_MINUTES = 120
 
 # Статуси: NEW -> CONFIRMED -> PREPARING -> COMPLETED (або CANCELLED)
 TRANSITIONS = {
@@ -100,11 +105,15 @@ def _get_booking_items(booking_id):
 
 
 def _booking_view(meta):
+    table = meta.get("table")
+    tables = meta.get("tables") or ([table] if _is_int(table, 1, 100) else [])
     return {
         "id": meta["pk"].split("#", 1)[1],
         "date": meta["date"],
         "time": meta["time"],
-        "table": meta["table"],
+        "hall": meta.get("hall", 1 if tables else None),
+        "tables": tables,
+        "table": table,
         "guests": meta["guests"],
         "organizer": meta["organizer"],
         "phone": meta.get("phone", ""),
@@ -130,7 +139,7 @@ def _build_summary(meta, orders):
     prepaid = meta.get("prepaid", 0)
 
     warnings = []
-    if len(participants) != meta["guests"]:
+    if len(participants) != meta["guests"] and not meta.get("group_preorder", False):
         warnings.append(
             f"Учасників у списку: {len(participants)}, гостей у бронюванні: {meta['guests']}"
         )
@@ -157,6 +166,45 @@ def _refresh_totals(booking_id):
     )
 
 
+def _prepare_order(items):
+    if not isinstance(items, list) or len(items) > MAX_ITEMS_PER_ORDER:
+        return None, None, f"items must be a list of up to {MAX_ITEMS_PER_ORDER} entries"
+
+    lines = []
+    subtotal = 0
+    for entry in items:
+        dish_id = entry.get("dish_id") if isinstance(entry, dict) else None
+        qty = entry.get("qty") if isinstance(entry, dict) else None
+        if not isinstance(dish_id, str) or not dish_id:
+            return None, None, "Each item needs a dish_id"
+        if not _is_int(qty, 1, MAX_QTY):
+            return None, None, f"qty must be an integer from 1 to {MAX_QTY}"
+
+        dish = menu_table.get_item(Key={"pk": "MENU", "sk": f"DISH#{dish_id}"}).get("Item")
+        if dish is None:
+            return None, None, f"Unknown dish: {dish_id}"
+        if dish.get("available", True) is False:
+            return None, None, f"Dish is unavailable: {dish_id}"
+
+        price = dish["price"]
+        line_total = price * qty
+        subtotal += line_total
+        lines.append(
+            {
+                "dish_id": dish_id,
+                "name": dish["name"],
+                "price": price,
+                "qty": qty,
+                "line_total": line_total,
+            }
+        )
+    return lines, subtotal, None
+
+
+def _serialized_item(item):
+    return {key: serializer.serialize(value) for key, value in item.items()}
+
+
 def _set_status(booking_id, current, new):
     try:
         bookings_table.update_item(
@@ -173,6 +221,88 @@ def _set_status(booking_id, current, new):
     return True
 
 
+def _set_booking_status(booking_id, current, new, seating=None):
+    names = {"#s": "status"}
+    values = {":new": new, ":current": current}
+    updates = ["#s = :new"]
+
+    if seating:
+        names["#t"] = "table"
+        values[":hall"] = seating["hall"]
+        values[":tables"] = seating["tables"]
+        values[":table"] = seating["tables"][0]
+        updates.extend(["hall = :hall", "tables = :tables", "#t = :table"])
+
+    try:
+        bookings_table.update_item(
+            Key={"pk": f"BOOKING#{booking_id}", "sk": "META"},
+            UpdateExpression="SET " + ", ".join(updates),
+            ConditionExpression="#s = :current",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
+def _items_for_date(day):
+    items = []
+    kwargs = {
+        "IndexName": "by_date",
+        "KeyConditionExpression": Key("gsi1pk").eq(f"DATE#{day}"),
+    }
+    while True:
+        result = bookings_table.query(**kwargs)
+        items.extend(result.get("Items", []))
+        if "LastEvaluatedKey" not in result:
+            break
+        kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+    return items
+
+
+def _validate_seating(hall, tables, guests):
+    if not _is_int(hall, 1, HALL_COUNT):
+        return "hall must be an integer from 1 to 5"
+    if (
+        not isinstance(tables, list)
+        or not tables
+        or any(not _is_int(table, 1, len(TABLE_CAPACITIES)) for table in tables)
+        or len(set(tables)) != len(tables)
+    ):
+        return "tables must contain unique table numbers from 1 to 5"
+
+    ordered = sorted(tables)
+    if ordered != list(range(ordered[0], ordered[-1] + 1)):
+        return "combined tables must be adjacent"
+    if guests <= 5 and len(ordered) != 1:
+        return "groups of up to 5 guests must use one table"
+    if guests > 5 and len(ordered) == 1:
+        return "groups over 5 guests need adjacent tables"
+    if sum(TABLE_CAPACITIES[table - 1] for table in ordered) < guests:
+        return "selected tables do not have enough seats"
+    return None
+
+
+def _tables_are_available(booking_id, day, time, hall, tables):
+    requested_minutes = int(time[:2]) * 60 + int(time[3:])
+    for meta in _items_for_date(day):
+        if meta["pk"] == f"BOOKING#{booking_id}" or meta.get("status") not in {"CONFIRMED", "PREPARING"}:
+            continue
+        existing_hall = meta.get("hall", 1)
+        if existing_hall != hall:
+            continue
+        existing_tables = meta.get("tables") or ([meta["table"]] if meta.get("table") is not None else [])
+        if not set(tables).intersection(existing_tables):
+            continue
+        existing_minutes = int(meta["time"][:2]) * 60 + int(meta["time"][3:])
+        if abs(requested_minutes - existing_minutes) < BOOKING_DURATION_MINUTES:
+            return False
+    return True
+
+
 def create_booking(event):
     body = _parse_body(event)
     if body is None:
@@ -181,8 +311,7 @@ def create_booking(event):
     booking_date = body.get("date")
     booking_time = body.get("time")
     claims = _claims(event)
-    # Організатор береться з токена; лише адміністратор може вказати ім'я гостя вручну
-    if _is_admin(claims) and body.get("organizer"):
+    if body.get("organizer"):
         organizer = body.get("organizer")
     else:
         organizer = claims.get("name") or claims.get("email")
@@ -199,7 +328,7 @@ def create_booking(event):
         return _error(400, "time must be in HH:MM format")
     if not isinstance(organizer, str) or not 0 < len(organizer.strip()) <= 50:
         return _error(400, "organizer must be a string of 1-50 characters")
-    if not _is_int(table, 1, 100):
+    if table is not None and not _is_int(table, 1, 100):
         return _error(400, "table must be an integer from 1 to 100")
     if not _is_int(guests, 1, 30):
         return _error(400, "guests must be an integer from 1 to 30")
@@ -212,30 +341,59 @@ def create_booking(event):
     if serve_time != "" and not _valid_time(serve_time):
         return _error(400, "serve_time must be in HH:MM format")
 
+    lines, subtotal, order_error = _prepare_order(body.get("items", []))
+    if order_error:
+        return _error(400, order_error)
+
     booking_id = uuid.uuid4().hex[:8]
-    bookings_table.put_item(
-        Item={
-            "pk": f"BOOKING#{booking_id}",
-            "sk": "META",
-            # Ключі індексу by_date: список бронювань за днем, відсортований за часом
-            "gsi1pk": f"DATE#{booking_date}",
-            "gsi1sk": f"{booking_time}#{booking_id}",
-            "date": booking_date,
-            "time": booking_time,
-            "table": table,
-            "guests": guests,
-            "organizer": organizer.strip(),
-            "organizer_id": claims.get("sub", ""),
-            "phone": phone.strip(),
-            "notes": notes.strip(),
-            "prepaid": prepaid,
-            "serve_time": serve_time,
-            "status": "NEW",
-            "total_items": 0,
-            "total_amount": 0,
-            "participants_count": 0,
+    booking = {
+        "pk": f"BOOKING#{booking_id}",
+        "sk": "META",
+        "gsi1pk": f"DATE#{booking_date}",
+        "gsi1sk": f"{booking_time}#{booking_id}",
+        "date": booking_date,
+        "time": booking_time,
+        "guests": guests,
+        "organizer": organizer.strip(),
+        "organizer_id": claims.get("sub", ""),
+        "phone": phone.strip(),
+        "notes": notes.strip(),
+        "prepaid": prepaid,
+        "serve_time": serve_time,
+        "status": "NEW",
+        "total_items": sum(line["qty"] for line in lines),
+        "total_amount": subtotal,
+        "participants_count": 1 if lines else 0,
+        **({"group_preorder": True} if lines else {}),
+        **({"table": table} if table is not None else {}),
+    }
+    transaction = [
+        {
+            "Put": {
+                "TableName": bookings_table.name,
+                "Item": _serialized_item(booking),
+                "ConditionExpression": "attribute_not_exists(pk)",
+            }
         }
-    )
+    ]
+    if lines:
+        order = {
+            "pk": f"BOOKING#{booking_id}",
+            "sk": f"ORDER#{organizer.strip()}",
+            "participant": organizer.strip(),
+            "items": lines,
+            "subtotal": subtotal,
+        }
+        transaction.append(
+            {
+                "Put": {
+                    "TableName": bookings_table.name,
+                    "Item": _serialized_item(order),
+                    "ConditionExpression": "attribute_not_exists(pk)",
+                }
+            }
+        )
+    dynamodb.meta.client.transact_write_items(TransactItems=transaction)
     return _response(201, {"id": booking_id, "status": "NEW"})
 
 
@@ -249,17 +407,7 @@ def list_bookings(event):
     if status_filter is not None and status_filter not in TRANSITIONS:
         return _error(400, "Unknown status")
 
-    items = []
-    kwargs = {
-        "IndexName": "by_date",
-        "KeyConditionExpression": Key("gsi1pk").eq(f"DATE#{day}"),
-    }
-    while True:
-        result = bookings_table.query(**kwargs)
-        items.extend(result.get("Items", []))
-        if "LastEvaluatedKey" not in result:
-            break
-        kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+    items = _items_for_date(day)
 
     bookings = []
     for meta in items:
@@ -292,42 +440,15 @@ def put_order(event):
 
     if not isinstance(participant, str) or not 0 < len(participant.strip()) <= 50:
         return _error(400, "participant must be a string of 1-50 characters")
-    if not isinstance(items, list) or len(items) > MAX_ITEMS_PER_ORDER:
-        return _error(400, f"items must be a list of up to {MAX_ITEMS_PER_ORDER} entries")
-
     meta, _ = _get_booking_items(booking_id)
     if meta is None:
         return _error(404, "Booking not found")
     if meta["status"] != "NEW":
         return _error(409, "Order can no longer be edited")
 
-    lines = []
-    subtotal = 0
-    for entry in items:
-        dish_id = entry.get("dish_id") if isinstance(entry, dict) else None
-        qty = entry.get("qty") if isinstance(entry, dict) else None
-        if not isinstance(dish_id, str) or not dish_id:
-            return _error(400, "Each item needs a dish_id")
-        if not _is_int(qty, 1, MAX_QTY):
-            return _error(400, f"qty must be an integer from 1 to {MAX_QTY}")
-
-        # Ціна береться ТІЛЬКИ з таблиці меню, а не з запиту клієнта
-        dish = menu_table.get_item(Key={"pk": "MENU", "sk": f"DISH#{dish_id}"}).get("Item")
-        if dish is None:
-            return _error(400, f"Unknown dish: {dish_id}")
-
-        price = dish["price"]
-        line_total = price * qty
-        subtotal += line_total
-        lines.append(
-            {
-                "dish_id": dish_id,
-                "name": dish["name"],
-                "price": price,
-                "qty": qty,
-                "line_total": line_total,
-            }
-        )
+    lines, subtotal, order_error = _prepare_order(items)
+    if order_error:
+        return _error(400, order_error)
 
     name = participant.strip()
     bookings_table.put_item(
@@ -393,9 +514,76 @@ def update_status(event):
     if new_status not in TRANSITIONS[current]:
         return _error(409, f"Cannot change status from {current} to {new_status}")
 
-    if not _set_status(booking_id, current, new_status):
+    seating = None
+    if new_status == "CONFIRMED":
+        hall = body.get("hall")
+        tables = body.get("tables")
+        seating_error = _validate_seating(hall, tables, meta["guests"])
+        if seating_error:
+            return _error(400, seating_error)
+        if not _tables_are_available(booking_id, meta["date"], meta["time"], hall, tables):
+            return _error(409, "Selected tables are no longer available; choose another free place")
+        seating = {"hall": hall, "tables": sorted(tables)}
+
+    if not _set_booking_status(booking_id, current, new_status, seating):
         return _error(409, "Status was changed by someone else, reload and try again")
-    return _response(200, {"id": booking_id, "status": new_status})
+    result = {"id": booking_id, "status": new_status}
+    if seating:
+        result.update(seating)
+    return _response(200, result)
+
+
+def remove_order(event):
+    """Видалення учасника із замовлення (лише адмін, поки бронювання NEW)."""
+    booking_id = event["pathParameters"]["id"]
+    body = _parse_body(event)
+    if body is None:
+        return _error(400, "Invalid JSON")
+    participant = body.get("participant")
+    if not isinstance(participant, str) or not participant.strip():
+        return _error(400, "participant is required")
+
+    meta, _ = _get_booking_items(booking_id)
+    if meta is None:
+        return _error(404, "Booking not found")
+    if meta["status"] != "NEW":
+        return _error(409, "Order can no longer be edited")
+
+    name = participant.strip()
+    bookings_table.delete_item(Key={"pk": f"BOOKING#{booking_id}", "sk": f"ORDER#{name}"})
+    _refresh_totals(booking_id)
+    return _response(200, {"removed": name})
+
+
+def list_guests(event):
+    """Гості, зведені з усіх бронювань (Scan достатній для невеликого ресторану)."""
+    metas = []
+    kwargs = {"FilterExpression": Attr("sk").eq("META")}
+    while True:
+        result = bookings_table.scan(**kwargs)
+        metas.extend(result.get("Items", []))
+        if "LastEvaluatedKey" not in result:
+            break
+        kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+
+    guests = {}
+    for meta in metas:
+        if meta["status"] == "CANCELLED":
+            continue
+        phone = meta.get("phone", "")
+        key = phone or meta["organizer"].lower()
+        guest = guests.setdefault(
+            key,
+            {"name": meta["organizer"], "phone": phone, "visits": 0, "total_spent": 0, "last_date": ""},
+        )
+        guest["visits"] += 1
+        guest["total_spent"] += meta.get("total_amount", 0)
+        if meta["date"] >= guest["last_date"]:
+            guest["last_date"] = meta["date"]
+            guest["name"] = meta["organizer"]
+
+    ordered = sorted(guests.values(), key=lambda g: g["last_date"], reverse=True)
+    return _response(200, {"count": len(ordered), "guests": ordered})
 
 
 ROUTES = {
@@ -405,10 +593,17 @@ ROUTES = {
     "GET /bookings/{id}/summary": get_summary,
     "POST /bookings/{id}/confirm": confirm_booking,
     "PATCH /bookings/{id}/status": update_status,
+    "POST /bookings/{id}/orders/remove": remove_order,
+    "GET /guests": list_guests,
 }
 
 
-ADMIN_ROUTES = {"GET /bookings", "PATCH /bookings/{id}/status"}
+ADMIN_ROUTES = {
+    "GET /bookings",
+    "PATCH /bookings/{id}/status",
+    "POST /bookings/{id}/orders/remove",
+    "GET /guests",
+}
 
 
 def handler(event, context):

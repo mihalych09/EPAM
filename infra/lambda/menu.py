@@ -49,7 +49,8 @@ def handler(event, context):
             "category": item["category"],
         }
         for item in items
-        if not category or item["category"] == category
+        if item.get("available", True) is not False
+        and (not category or item["category"] == category)
     ]
 
     return _response(200, {"count": len(dishes), "dishes": dishes})

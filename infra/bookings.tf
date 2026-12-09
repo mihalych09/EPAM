@@ -5,6 +5,11 @@ resource "aws_dynamodb_table" "bookings" {
   hash_key     = "pk"
   range_key    = "sk"
 
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
   attribute {
     name = "pk"
     type = "S"
@@ -59,7 +64,7 @@ resource "aws_iam_role_policy_attachment" "bookings_logs" {
 
 data "aws_iam_policy_document" "bookings_access" {
   statement {
-    actions = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"]
+    actions = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:TransactWriteItems"]
     resources = [
       aws_dynamodb_table.bookings.arn,
       "${aws_dynamodb_table.bookings.arn}/index/*",
@@ -122,6 +127,8 @@ locals {
     "GET /bookings/{id}/summary",
     "POST /bookings/{id}/confirm",
     "PATCH /bookings/{id}/status",
+    "POST /bookings/{id}/orders/remove",
+    "GET /guests",
   ]
 }
 
