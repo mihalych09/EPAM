@@ -11,12 +11,18 @@ sys.path.insert(0, str(LAMBDA_DIR))
 
 @pytest.fixture(autouse=True)
 def fake_env(monkeypatch):
-    # Lambda code often reads environment variables at import time.
-    # Fake values let the import succeed without real AWS access.
     monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-central-1")
-    monkeypatch.setenv("TABLE_NAME", "test-table")
+    monkeypatch.setenv("BOOKINGS_TABLE", "test-bookings")
+    monkeypatch.setenv("MENU_TABLE", "test-menu")
+    monkeypatch.setenv("TABLE_NAME", "test-menu")
 
 
 @pytest.mark.parametrize("module", ["bookings", "menu", "menu_admin"])
 def test_module_imports(module):
     importlib.import_module(module)
+
+@pytest.fixture(autouse=True)
+def fake_env(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-central-1")
+    monkeypatch.setenv("BOOKINGS_TABLE", "test-bookings")
+    monkeypatch.setenv("MENU_TABLE", "test-menu")
